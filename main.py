@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+import os
+import numpy as np
+import time
+import torch
+from torch import optim
+# -custom-written libraries
+import utils
+from utils import checkattr
+from data.load import get_context_set
+from models import define_models as define
+from models.cl.continual_learner import ContinualLearner
+from models.cl.memory_buffer import MemoryBuffer
+from models.cl import fromp_optimizer
+from train.train_task_based import train_cl, train_fromp, train_gen_classifier
+from params import options
+from params.param_stamp import get_param_stamp, get_param_stamp_from_args, visdom_name
+from params.param_values import set_method_options,check_for_errors,set_default_values
+from eval import evaluate, callbacks as cb
+from visual import visual_plt
+import copy
+import json
+import re
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+def _resolve_rotation_sweep(args):
+    sweep_spec = getattr(args, 'rotation_angle_sweep', None)
+    if sweep_spec is None:
+        return None
+
+    if sweep_spec:
+        candidates = [float(angle) for angle in sweep_spec]
+    else:
+        candidates = list(options.ROTATION_SWEEP_PRESET)
+
+    base_angle = getattr(args, 'adversarial_rotation_angle', None)
+    if base_angle is not None:
+        candidates = [float(base_angle)] + candidates
+
+    resolved = []
+    seen = set()
+    for angle in candidates:
+        key = float(angle)
+        if key in seen:
+            continue
+        resolved.append(key)
+        seen.add(key)
+    return resolved
+
+def _write_seed_summary(results, result_dir):
+    if not results:
+        return None
+    first_stamp = results[0]['param_stamp']
+    base_stamp = re.sub(r'-s\d+$', '', first_stamp)
+    summary_name = f"seed-summary-{base_stamp}-n{len(results)}.txt"
+    summary_path = os.path.join(result_dir, summary_name)
+
+    overall_average = sum(item['average'] for item in results) / len(results)
+
+    with open(summary_path, 'w') as summary_file:
+        for item in results:
+            summary_file.write(
+                f"Seed {item['seed']} (param_stamp: {item['param_stamp']})\n"
+            )
+            for context_idx, acc in enumerate(item['accuracies'], 1):
+                summary_file.write(f"Context {context_idx}\t{acc:.6f}\n")
+            summary_file.write(f"Average\t{item['average']:.6f}\n\n")
+        summary_file.write(
+            f"Overall average accuracy across seeds\t{overall_average:.6f}\n"
+        )
+
+    return summary_path
+
+
+## Function for specifying input-options and organizing / checking them
+def handle_inputs():
+    # Set indicator-dictionary for correctly retrieving / checking input options
+    kwargs = {'main': True}
+    # Define input options
+    parser = options.define_args(filename="main", description='Run an individual continual learning experiment '
+                                                              'using the "academic continual learning setting".')
+    parser = options.add_general_options(parser, include_seed_count=True, **kwargs)
+    parser = options.add_eval_options(parser, **kwargs)
+    parser = options.add_problem_options(parser, **kwargs)
+    parser = options.add_model_options(parser, **kwargs)
+    parser = options.add_train_options(parser, **kwargs)
+    parser = options.add_cl_options(parser, **kwargs)
+
+    # adaptive_projection
+    parser.add_argument("--lambda_0", type=float, default=0.3, help="Initial lambda value")
+    parser.add_argument('--use_adaptive', action='store_true', default=False,
+                        help='Enable adaptive regularization on top of basic regularization')
+    parser.add_argument('--scaling_power', type=float, default=0.33,
+                        help='Scaling power for adaptive regularization (default: 0.33 as in paper)')
+    parser.add_argument('--ablation_fixed_numerator', action='store_true', default=False,
+                        help='Fix numerator to constant value for ablation study')
+    parser.add_argument('--fixed_numerator_value', type=float, default=10.0,
+                        help='Fixed numerator value (default: 10.0)')
+    parser.add_argument('--ablation_fixed_denominator', action='store_true', default=False,
+                        help='Fix numerator to constant value for ablation study')
+    parser.add_argument('--fixed_denominator_value', type=float, default=0.01,
+                        help='Fixed denominator value (default: 0.01)')
+
+    # test
+    parser.add_argument('--tasks', type=int, default=5,
+                        help='Number of tasks (default: 5 for SplitMNIST)')
+    parser.add_argument('--epochs', type=int, default=10,
+                        help='Number of training epochs per task')
+
+    # Parse, process and check chosen options
+    args = parser.parse_args()
+    print(f"\n[DEBUG] Args: {args}\n", flush=True)
+    set_method_options(args)                         # -if a method's "convenience"-option is chosen, select components
+    set_default_values(args, also_hyper_params=True) # -set defaults, some are based on chosen scenario / experiment
+    check_for_errors(args, **kwargs)                 # -check whether incompatible options are selected
+    return args
+
+
+def run(args, verbose=False):
+
+    # Create plots- and results-directories if needed
+    if not os.path.isdir(args.r_dir):
+        os.mkdir(args.r_dir)
+    if checkattr(args, 'pdf') and not os.path.isdir(args.p_dir):
+        os.mkdir(args.p_dir)
+
+    # If only want param-stamp, get it printed to screen and exit
+    if checkattr(args, 'get_stamp'):
+        print(get_param_stamp_from_args(args=args))
+        exit()
+
+    # Use cuda or mps (apple silicon)?
+    cuda = torch.cuda.is_available() and args.gpu
+    mps = torch.backends.mps.is_available() and args.gpu
+    if cuda:
+        device = torch.device("cuda:0")
+    elif mps:
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+
+    # Report whether cuda or mps is used
+    if verbose:
+        if cuda:
+            print("CUDA is used")
+        elif mps:
+            print("MPS is used (apple silicon GPU)")
+        else:
+            print("NO GPU is used!")
+
+    # Set random seeds
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if cuda:
+        torch.cuda.manual_seed(args.seed)
+    elif mps:
+        torch.mps.manual_seed(args.seed)
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #----------------#
+    #----- DATA -----#
+    #----------------#
+
+    # Prepare data for chosen experiment
+    if verbose:
+        print("\n\n " +' LOAD DATA '.center(70, '*'))
+    (train_datasets, test_datasets), config = get_context_set(
+        name=args.experiment, scenario=args.scenario, contexts=args.contexts, data_dir=args.d_dir,
+        normalize=checkattr(args, "normalize"), verbose=verbose, exception=(args.seed==0),
+        singlehead=checkattr(args, 'singlehead'), train_set_per_class=checkattr(args, 'gen_classifier'),
+        adversarial_label_shuffle=checkattr(args, 'adversarial_label_shuffle'),
+        adversarial_rotation_angle=getattr(args, 'adversarial_rotation_angle', None)
+    )
+    # The experiments in this script follow the academic continual learning setting,
+    # the above lines of code therefore load both the 'context set' and the 'data stream'
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #-----------------------------#
+    #----- FEATURE EXTRACTOR -----#
+    #-----------------------------#
+
+    # Define the feature extractor
+    depth = args.depth if hasattr(args, 'depth') else 0
+    use_feature_extractor = checkattr(args, 'hidden') or (
+            checkattr(args, 'freeze_convE') and (not args.replay=="generative") and (not checkattr(args, "add_buffer"))
+            and (not checkattr(args, 'gen_classifier'))
+    )
+    #--> when the convolutional layers are frozen, it is faster to put the data through these layers only once at the
+    #     beginning, but this currently does not work with iCaRL or pixel-level generative replay/classification
+    if use_feature_extractor and depth>0:
+        if verbose:
+            print("\n\n " + ' DEFINE FEATURE EXTRACTOR '.center(70, '*'))
+        feature_extractor = define.define_feature_extractor(args=args, config=config, device=device)
+        # - initialize (pre-trained) parameters
+        define.init_params(feature_extractor, args, verbose=verbose)
+        # - freeze the parameters & set model to eval()-mode
+        for param in feature_extractor.parameters():
+            param.requires_grad = False
+        feature_extractor.eval()
+        # - print characteristics of feature extractor on the screen
+        if verbose:
+            utils.print_model_info(feature_extractor)
+        # - reset size and # of channels to reflect the extracted features rather than the original images
+        config = config.copy()  # -> make a copy to avoid overwriting info in the original config-file
+        config['size'] = feature_extractor.conv_out_size
+        config['channels'] = feature_extractor.conv_out_channels
+        depth = 0
+    else:
+        feature_extractor = None
+
+    # Convert original data to features (so this doesn't need to be done at run-time)
+    if (feature_extractor is not None) and args.depth>0:
+        if verbose:
+            print("\n\n " + ' PUT DATA TRHOUGH FEATURE EXTRACTOR '.center(70, '*'))
+        train_datasets = utils.preprocess(feature_extractor, train_datasets, config, batch=args.batch,
+                                          message='<TRAINSET>')
+        test_datasets = utils.preprocess(feature_extractor, test_datasets, config, batch=args.batch,
+                                         message='<TESTSET> ')
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #----------------------#
+    #----- CLASSIFIER -----#
+    #----------------------#
+
+    # Define the classifier
+    if verbose:
+        print("\n\n " + ' DEFINE THE CLASSIFIER '.center(70, '*'))
+    model = define.define_classifier(args=args, config=config, device=device, depth=depth)
+
+    model.use_adaptive = args.use_adaptive
+    model.lambda_0 = args.lambda_0
+
+    if hasattr(args, 'ablation_fixed_numerator'):
+        model.ablation_fixed_numerator = args.ablation_fixed_numerator
+        model.fixed_numerator_value = args.fixed_numerator_value
+
+    if hasattr(args, 'ablation_fixed_denominator'):
+        model.ablation_fixed_denominator = args.ablation_fixed_denominator
+        model.fixed_denominator_value = args.fixed_denominator_value
+
+    # Some type of classifiers consist of multiple networks
+    n_networks = len(train_datasets) if (checkattr(args, 'separate_networks') or
+                                         checkattr(args, 'gen_classifier')) else 1
+
+    # Go through all networks to ...
+    for network_id in range(n_networks):
+        model_to_set = getattr(model, 'context{}'.format(network_id+1)) if checkattr(args, 'separate_networks') else (
+            getattr(model, 'vae{}'.format(network_id)) if checkattr(args, 'gen_classifier') else model
+        )
+        # ... initialize / use pre-trained / freeze model-parameters, and
+        define.init_params(model_to_set, args)
+        # ... define optimizer (only include parameters that "requires_grad")
+        if not checkattr(args, 'fromp'):
+            model_to_set.optim_list = [{'params': filter(lambda p: p.requires_grad, model_to_set.parameters()),
+                                        'lr': args.lr}]
+            model_to_set.optim_type = args.optimizer
+            if model_to_set.optim_type in ("adam", "adam_reset"):
+                model_to_set.optimizer = optim.Adam(model_to_set.optim_list, betas=(0.9, 0.999))
+            elif model_to_set.optim_type=="sgd":
+                model_to_set.optimizer = optim.SGD(model_to_set.optim_list,
+                                                   momentum=args.momentum if hasattr(args, 'momentum') else 0.)
+
+    # On what scenario will model be trained? If needed, indicate whether singlehead output / how to set active classes.
+    model.scenario = args.scenario
+    model.classes_per_context = config['classes_per_context']
+    model.singlehead = checkattr(args, 'singlehead')
+    model.neg_samples = args.neg_samples if hasattr(args, 'neg_samples') else "all"
+
+    # Print some model-characteristics on the screen
+    if verbose:
+        if checkattr(args, 'gen_classifier') or checkattr(args, 'separate_networks'):
+            message = '{} copies of:'.format(len(train_datasets))
+            utils.print_model_info(model.vae0 if checkattr(args, 'gen_classifier') else model.context1, message=message)
+        else:
+            utils.print_model_info(model)
+
+    # -------------------------------------------------------------------------------------------------#
+
+    # ----------------------------------------------------#
+    # ----- CL-STRATEGY: CONTEXT-SPECIFIC COMPONENTS -----#
+    # ----------------------------------------------------#
+
+    # XdG: create for every context a "mask" for each hidden fully connected layer
+    if isinstance(model, ContinualLearner) and checkattr(args, 'xdg') and args.gating_prop > 0.:
+        model.mask_dict = {}
+        for context_id in range(args.contexts):
+            model.mask_dict[context_id + 1] = {}
+            for i in range(model.fcE.layers):
+                layer = getattr(model.fcE, "fcLayer{}".format(i + 1)).linear
+                if context_id == 0:
+                    model.excit_buffer_list.append(layer.excit_buffer)
+                n_units = len(layer.excit_buffer)
+                gated_units = np.random.choice(n_units, size=int(args.gating_prop * n_units), replace=False)
+                model.mask_dict[context_id + 1][i] = gated_units
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #-------------------------------------------------#
+    #----- CL-STRATEGY: PARAMETER REGULARIZATION -----#
+    #-------------------------------------------------#
+
+    # Options for computing the Fisher Information matrix (e.g., EWC, Online-EWC, KFAC-EWC, NCL)
+    use_fisher = hasattr(args, 'importance_weighting') and args.importance_weighting=="fisher" and \
+                 (checkattr(args, 'precondition') or checkattr(args, 'weight_penalty'))
+    if isinstance(model, ContinualLearner) and use_fisher:
+        # -how to estimate the Fisher Information
+        model.fisher_n = args.fisher_n if hasattr(args, 'fisher_n') else None
+        model.fisher_labels = args.fisher_labels if hasattr(args, 'fisher_labels') else 'all'
+        model.fisher_batch = args.fisher_batch if hasattr(args, 'fisher_batch') else 1
+        # -options relating to 'Offline EWC' (Kirkpatrick et al., 2017) and 'Online EWC' (Schwarz et al., 2018)
+        model.offline = checkattr(args, 'offline')
+        if not model.offline:
+            model.gamma = args.gamma if hasattr(args, 'gamma') else 1.
+        # -if requested, initialize Fisher with prior
+        if checkattr(args, 'fisher_init'):
+            model.data_size = args.data_size  #-> sets how strong the prior is
+            model.context_count = 1           #-> makes that already on the first context regularization will happen
+            if model.fisher_kfac:
+                model.initialize_kfac_fisher()
+            else:
+                model.initialize_fisher()
+
+    # Parameter regularization by adding a weight penalty (e.g., EWC, SI, NCL, EWC-KFAC)
+    if isinstance(model, ContinualLearner) and checkattr(args, 'weight_penalty'):
+        model.weight_penalty = True
+        model.importance_weighting = args.importance_weighting
+        if not checkattr(args, 'use_adaptive'):
+            model.reg_strength = args.reg_strength
+        if model.importance_weighting=='si':
+            model.epsilon = args.epsilon if hasattr(args, 'epsilon') else 0.1
+
+    # Parameter regularization through pre-conditioning of the gradient (e.g., OWM, NCL)
+    if isinstance(model, ContinualLearner) and checkattr(args, 'precondition'):
+        model.precondition = True
+        model.importance_weighting = args.importance_weighting
+        model.alpha = args.alpha
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #--------------------------------------------------#
+    #----- CL-STRATEGY: FUNCTIONAL REGULARIZATION -----#
+    #--------------------------------------------------#
+
+    # Should a distillation loss (i.e., soft targets) be used? (e.g., for LwF, but also for BI-R)
+    if isinstance(model, ContinualLearner) and hasattr(args, 'replay'):
+        model.replay_targets = "soft" if checkattr(args, 'distill') else "hard"
+        model.KD_temp = args.temp if hasattr(args, 'temp') else 2.
+        if args.replay=="current" and model.replay_targets=="soft":
+            model.lwf_weighting = True
+
+    # Should the FROMP-optimizer by used?
+    if checkattr(args, 'fromp'):
+        model.optimizer = fromp_optimizer.opt_fromp(model, lr=args.lr, tau=args.tau, betas=(0.9, 0.999))
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #-------------------------------#
+    #----- CL-STRATEGY: REPLAY -----#
+    #-------------------------------#
+
+    # DGR: Should a separate generative model be trained to generate the data to be replayed?
+    train_gen = True if (args.replay=="generative" and not checkattr(args, 'feedback')) else False
+    if train_gen:
+        if verbose:
+            print("\n\n " + ' SEPARATE GENERATIVE MODEL '.center(70, '*'))
+        # -specify architecture
+        generator = define.define_vae(args=args, config=config, device=device, depth=depth)
+        # -initialize parameters
+        define.init_params(generator, args, verbose=verbose)
+        # -set optimizer(s)
+        generator.optim_list = [{'params': filter(lambda p: p.requires_grad, generator.parameters()),
+                                 'lr': args.lr_gen}]
+        generator.optim_type = args.optimizer
+        if generator.optim_type in ("adam", "adam_reset"):
+            generator.optimizer = optim.Adam(generator.optim_list, betas=(0.9, 0.999))
+        elif generator.optim_type == "sgd":
+            generator.optimizer = optim.SGD(generator.optim_list)
+        # -print architecture to screen
+        if verbose:
+            utils.print_model_info(generator)
+    else:
+        generator = None
+
+    # Should the model be trained with replay?
+    if isinstance(model, ContinualLearner) and hasattr(args, 'replay'):
+        model.replay_mode = args.replay
+
+    # A-GEM: How should the gradient of the loss on replayed data be used? (added, as inequality constraint or both?)
+    if isinstance(model, ContinualLearner) and hasattr(args, 'use_replay'):
+        model.use_replay = args.use_replay
+        model.eps_agem = args.eps_agem if hasattr(args, 'eps_agem') else 0.
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #-------------------------#
+    #----- MEMORY BUFFER -----#
+    #-------------------------#
+
+    # Should a memory buffer be maintained? (e.g., for experience replay, FROMP or prototype-based classification)
+    use_memory_buffer = checkattr(args, 'prototypes') or checkattr(args, 'add_buffer') \
+                        or args.replay=="buffer" or checkattr(args, 'fromp')
+    if isinstance(model, MemoryBuffer) and use_memory_buffer:
+        model.use_memory_buffer = True
+        model.budget_per_class = args.budget
+        model.use_full_capacity = checkattr(args, 'use_full_capacity')
+        model.sample_selection = args.sample_selection if hasattr(args, 'sample_selection') else 'random'
+        model.norm_exemplars = (model.sample_selection=="herding")
+
+    # Should the memory buffer be added to the training set of the current context?
+    model.add_buffer = checkattr(args, 'add_buffer')
+
+    # Should classification be done using prototypes as class templates?
+    model.prototypes = checkattr(args, 'prototypes')
+
+    # Relevant for iCaRL: whether to use binary distillation loss for previous classes
+    if model.label=="Classifier":
+        model.binaryCE = checkattr(args, 'bce')
+        model.binaryCE_distill = checkattr(args, 'bce_distill')
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #---------------------------#
+    #----- PARAMETER STAMP -----#
+    #---------------------------#
+
+    # Get parameter-stamp (and print on screen)
+    if verbose:
+        if verbose:
+            print('\n\n' + ' PARAMETER STAMP '.center(70, '*'))
+    param_stamp = get_param_stamp(
+        args, model.name, replay_model_name=generator.name if train_gen else None,
+        feature_extractor_name= feature_extractor.name if (feature_extractor is not None) else None, verbose=verbose,
+    )
+    if checkattr(args, 'adversarial_label_shuffle') and config.get('label_permutations'):
+        shuffle_path = os.path.join(args.r_dir, f"label-shuffle-{param_stamp}.json")
+        shuffle_payload = {
+            'scenario': args.scenario,
+            'strategy': config.get('label_shuffle_strategy'),
+            'contexts': config['label_permutations'],
+        }
+        with open(shuffle_path, 'w') as shuffle_file:
+            json.dump(shuffle_payload, shuffle_file, indent=2)
+        if verbose:
+            print(f"Saved adversarial label permutations to {shuffle_path}")
+
+    rotation_contexts = config.get('rotation_per_context')
+    if rotation_contexts:
+        rotation_path = os.path.join(args.r_dir, f"rotation-{param_stamp}.json")
+        rotation_payload = {
+            'scenario': args.scenario,
+            'angle_degrees': config.get('adversarial_rotation_angle'),
+            'contexts': rotation_contexts,
+        }
+        with open(rotation_path, 'w') as rotation_file:
+            json.dump(rotation_payload, rotation_file, indent=2)
+        if verbose:
+            print(f"Saved adversarial rotation summary to {rotation_path}")
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #---------------------#
+    #----- CALLBACKS -----#
+    #---------------------#
+
+    # Prepare for keeping track of performance during training for plotting in pdf
+    plotting_dict = evaluate.initiate_plotting_dict(args.contexts) if (
+            checkattr(args, 'pdf') or checkattr(args, 'results_dict')
+    ) else None
+
+    # Setting up Visdom environment
+    if utils.checkattr(args, 'visdom'):
+        if verbose:
+            print('\n\n'+' VISDOM '.center(70, '*'))
+        from visdom import Visdom
+        env_name = "{exp}{con}-{sce}".format(exp=args.experiment, con=args.contexts, sce=args.scenario)
+        visdom = {'env': Visdom(env=env_name), 'graph': visdom_name(args)}
+    else:
+        visdom = None
+
+    # Callbacks for reporting and visualizing loss
+    generator_loss_cbs = [
+        cb._VAE_loss_cb(log=args.loss_log, visdom=visdom, replay=False if args.replay=="none" else True,
+                        model=model if checkattr(args, 'feedback') else generator, contexts=args.contexts,
+                        iters_per_context=args.iters if checkattr(args, 'feedback') else args.g_iters)
+    ] if (train_gen or checkattr(args, 'feedback')) else [None]
+    loss_cbs = [
+        cb._gen_classifier_loss_cb(
+            log=args.loss_log, classes=config['classes'], visdom=visdom if args.loss_log>args.iters else None,
+        ) if checkattr(args, 'gen_classifier') else cb._classifier_loss_cb(
+            log=args.loss_log, visdom=visdom, model=model, contexts=args.contexts, iters_per_context=args.iters,
+        )
+    ] if (not checkattr(args, 'feedback')) else generator_loss_cbs
+
+    # Callbacks for evaluating and plotting generated / reconstructed samples
+    no_samples = (checkattr(args, "no_samples") or feature_extractor is not None)
+    sample_cbs = [
+        cb._sample_cb(log=args.sample_log, visdom=visdom, config=config, sample_size=args.sample_n,
+                      test_datasets=None if checkattr(args, 'gen_classifier') else test_datasets)
+    ] if (train_gen or checkattr(args, 'feedback') or checkattr(args, 'gen_classifier')) and not no_samples else [None]
+
+    # Callbacks for reporting and visualizing accuracy
+    # -after each [acc_log], for visdom
+    eval_cbs = [
+        cb._eval_cb(log=args.acc_log, test_datasets=test_datasets, visdom=visdom, iters_per_context=args.iters,
+                    test_size=args.acc_n)
+    ] if (not checkattr(args, 'prototypes')) and (not checkattr(args, 'gen_classifier')) else [None]
+    # -after each context, for plotting in pdf (when using prototypes / generative classifier, this is also for visdom)
+    context_cbs = [
+        cb._eval_cb(log=args.iters, test_datasets=test_datasets, plotting_dict=plotting_dict,
+                    visdom=visdom if checkattr(args, 'prototypes') or checkattr(args, 'gen_classifier') else None,
+                    iters_per_context=args.iters, test_size=args.acc_n, S=args.eval_s if hasattr(args, 'eval_s') else 1)
+    ]
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #--------------------#
+    #----- TRAINING -----#
+    #--------------------#
+
+    # Should a baseline be used (i.e., 'joint training' or 'cummulative training')?
+    baseline = 'joint' if checkattr(args, 'joint') else ('cummulative' if checkattr(args, 'cummulative') else 'none')
+
+    # Train model
+    if args.train:
+        if verbose:
+            print('\n\n' + ' TRAINING '.center(70, '*'))
+
+        # 如果命令行请求计时，则记录当前时间
+        if args.time:
+            start = time.time()
+
+        # 3. 统一的训练函数调用
+        train_fn = train_fromp if checkattr(args, 'fromp') else (
+            train_gen_classifier if checkattr(args, 'gen_classifier') else train_cl
+        )
+        train_kwargs = dict(
+            model=model,
+            train_datasets=train_datasets,
+            iters=args.iters,
+            batch_size=args.batch,
+            baseline=baseline,
+            sample_cbs=sample_cbs,
+            eval_cbs=eval_cbs,
+            loss_cbs=loss_cbs,
+            context_cbs=context_cbs,
+            generator=generator,
+            gen_iters=args.g_iters if hasattr(args, 'g_iters') else args.iters,
+            gen_loss_cbs=generator_loss_cbs,
+            experiment=args.experiment,
+        )
+        if train_fn is train_cl:
+            train_kwargs['test_datasets'] = test_datasets
+        train_fn(**train_kwargs)
+
+        # 4. 如果请求了计时，并且 start_time 已被成功记录，则计算总时长
+        if args.time:
+            training_time = time.time() - start
+            time_file = open("{}/time-{}.txt".format(args.r_dir, param_stamp), 'w')
+            time_file.write('{}\n'.format(training_time))
+            time_file.close()
+            if verbose:
+                print("Total training time = {:.1f} seconds\n".format(training_time))
+
+        # 5. 保存模型
+        if args.save:
+            save_name = "mM-{}".format(param_stamp) if (
+                    not hasattr(args, 'full_stag') or args.full_stag == "none"
+            ) else "{}-{}".format(model.name, args.full_stag)
+            utils.save_checkpoint(model, args.m_dir, name=save_name, verbose=verbose)
+        lambda_averages = None
+        if getattr(model, 'use_adaptive', False) and hasattr(model, 'lambda_task_averages'):
+            lambda_path = os.path.join(args.r_dir, f"lambda-{param_stamp}.txt")
+            with open(lambda_path, 'w') as lambda_file:
+                for context_idx, avg_lambda in enumerate(model.lambda_task_averages, 1):
+                    lambda_file.write(f"{context_idx}\t{avg_lambda}\n")
+            if verbose:
+                print(f"Saved per-task average lambda values to {lambda_path}")
+            lambda_averages = list(model.lambda_task_averages)
+
+    else:
+        # Load previously trained model(s) (if goal is to only evaluate previously trained model)
+        if verbose:
+            print("\nLoading parameters of previously trained model...")
+        load_name = "mM-{}".format(param_stamp) if (
+                not hasattr(args, 'full_ltag') or args.full_ltag == "none"
+        ) else "{}-{}".format(model.name, args.full_ltag)
+        utils.load_checkpoint(model, args.m_dir, name=load_name, verbose=verbose, strict=False)
+
+        # Persist per-task statistics of adaptive regularization (if available)
+        lambda_averages = None
+        if getattr(model, 'use_adaptive', False) and hasattr(model, 'lambda_task_averages'):
+            lambda_path = os.path.join(args.r_dir, f"lambda-{param_stamp}.txt")
+            with open(lambda_path, 'w') as lambda_file:
+                for context_idx, avg_lambda in enumerate(model.lambda_task_averages, 1):
+                    lambda_file.write(f"{context_idx}\t{avg_lambda}\n")
+            if verbose:
+                print(f"Saved per-task average lambda values to {lambda_path}")
+            lambda_averages = list(model.lambda_task_averages)
+
+    #----------------------#
+    #----- EVALUATION -----#
+    #----------------------#
+
+    if verbose:
+        print('\n\n' + ' EVALUATION '.center(70, '*'))
+
+    # Set attributes of model that define how to do classification
+    if checkattr(args, 'gen_classifier'):
+        model.S = args.eval_s
+
+    # Evaluate accuracy of final model on full test-set
+    if verbose:
+        print("\n Accuracy of final model on test-set:")
+    accs = []
+    for i in range(args.contexts):
+        acc = evaluate.test_acc(
+            model, test_datasets[i], verbose=False, test_size=None, context_id=i, allowed_classes=list(
+                range(config['classes_per_context']*i, config['classes_per_context']*(i+1))
+            ) if (args.scenario=="task" and not checkattr(args, 'singlehead')) else None,
+        )
+        if verbose:
+            print(" - Context {}: {:.4f}".format(i + 1, acc))
+        accs.append(acc)
+    average_accs = sum(accs) / args.contexts
+    if verbose:
+        print('=> average accuracy over all {} contexts: {:.4f}\n\n'.format(args.contexts, average_accs))
+    bwt_values = None
+    if hasattr(model, 'post_context_accuracies') and model.post_context_accuracies:
+        final_history = model.post_context_accuracies[-1]
+        num_contexts = len(model.post_context_accuracies)
+        bwt_values = []
+        for task_idx in range(num_contexts):
+            own_performance = model.post_context_accuracies[task_idx][task_idx]
+            if task_idx >= len(final_history) or task_idx == num_contexts - 1:
+                bwt = 0.0
+            else:
+                bwt = final_history[task_idx] - own_performance
+            bwt_values.append(bwt)
+        bwt_path = os.path.join(args.r_dir, f"bwt-{param_stamp}.txt")
+        with open(bwt_path, 'w') as bwt_file:
+            for context_idx, value in enumerate(bwt_values, 1):
+                bwt_file.write(f"{context_idx}\t{value}\n")
+        if verbose:
+            print("Backward Transfer (BWT):")
+            for context_idx, value in enumerate(bwt_values, 1):
+                print(f" - Context {context_idx}: {value:.4f}")
+
+
+    # -write out to text file
+    file_name = "{}/acc-{}{}.txt".format(args.r_dir, param_stamp,
+                                         "--S{}".format(args.eval_s) if checkattr(args, 'gen_classifier') else "")
+    output_file = open(file_name, 'w')
+    output_file.write('{}\n'.format(average_accs))
+    output_file.close()
+    # -if requested, also save the results-dict (with accuracy after each task)
+    if checkattr(args, 'results_dict'):
+        file_name = "{}/dict-{}--n{}{}".format(args.r_dir, param_stamp, "All" if args.acc_n is None else args.acc_n,
+                                               "--S{}".format(args.eval_s) if checkattr(args, 'gen_classifier') else "")
+        utils.save_object(plotting_dict, file_name)
+
+    #-------------------------------------------------------------------------------------------------#
+
+    #--------------------#
+    #----- PLOTTING -----#
+    #--------------------#
+
+    # If requested, generate pdf
+    if checkattr(args, 'pdf'):
+        # -open pdf
+        plot_name = "{}/{}.pdf".format(args.p_dir, param_stamp)
+        pp = visual_plt.open_pdf(plot_name)
+        # -show samples and reconstructions (either from main model or from separate generator)
+        if checkattr(args, 'feedback') or args.replay=="generative" or checkattr(args, 'gen_classifier'):
+            evaluate.show_samples(
+                model if checkattr(args, 'feedback') or checkattr(args, 'gen_classifier') else generator, config,
+                size=args.sample_n, pdf=pp
+            )
+            if not checkattr(args, 'gen_classifier'):
+                for i in range(args.contexts):
+                    evaluate.show_reconstruction(model if checkattr(args, 'feedback') else generator,
+                                                 test_datasets[i], config, pdf=pp, context=i+1)
+        figure_list = []  #-> create list to store all figures to be plotted
+        # -generate all figures (and store them in [figure_list])
+        plot_list = []
+        for i in range(args.contexts):
+            plot_list.append(plotting_dict["acc per context"]["context {}".format(i + 1)])
+        figure = visual_plt.plot_lines(
+            plot_list, x_axes=plotting_dict["x_context"],
+            line_names=['context {}'.format(i + 1) for i in range(args.contexts)]
+        )
+        figure_list.append(figure)
+        figure = visual_plt.plot_lines(
+            [plotting_dict["average"]], x_axes=plotting_dict["x_context"],
+            line_names=['average all contexts so far']
+        )
+        figure_list.append(figure)
+        # -add figures to pdf
+        for figure in figure_list:
+            pp.savefig(figure)
+        # -close pdf
+        pp.close()
+        # -print name of generated plot on screen
+        if verbose:
+            print("\nGenerated plot: {}\n".format(plot_name))
+
+    return {
+        'seed': args.seed,
+        'param_stamp': param_stamp,
+        'accuracies': accs,
+        'average': average_accs,
+        'bwt': bwt_values,
+        'lambda_task_averages': lambda_averages,
+    }
+
+
+if __name__ == '__main__':
+    # -load input-arguments
+    args = handle_inputs()
+    rotation_sweep = _resolve_rotation_sweep(args)
+    # -run experiment (optionally across multiple seeds)
+    requested_seed_count = getattr(args, 'seed_count', 1)
+    seed_count = max(1, requested_seed_count)
+    seed_values = list(range(args.seed, args.seed + seed_count))
+    multi_results = []
+
+    total_runs = 0
+    for run_index, seed_value in enumerate(seed_values, 1):
+        run_args_base = copy.deepcopy(args)
+        run_args_base.seed = seed_value
+        angles_to_run = rotation_sweep if rotation_sweep else [
+            getattr(run_args_base, 'adversarial_rotation_angle', None)]
+        for angle_idx, angle in enumerate(angles_to_run, 1):
+            run_args = copy.deepcopy(run_args_base)
+            if rotation_sweep:
+                run_args.adversarial_rotation_angle = angle
+            run_args.rotation_angle_sweep = None
+            total_runs += 1
+            if seed_count > 1 or rotation_sweep:
+                header = " RUN {} -- seed {}".format(total_runs, seed_value)
+                if rotation_sweep:
+                    header += f" | angle {angle:g}"
+                print("\n" + f"{header} ".center(70, '='))
+            result = run(run_args, verbose=True)
+            result['angle'] = angle
+            multi_results.append(result)
+
+    if rotation_sweep and multi_results:
+        print("\n" + " ROTATION SWEEP SUMMARY ".center(70, '='))
+        angle_order = rotation_sweep
+        angle_groups = {angle: [] for angle in angle_order}
+        for item in multi_results:
+            angle = item.get('angle')
+            if angle in angle_groups:
+                angle_groups[angle].append(item)
+        summary_lines = []
+        for angle in angle_order:
+            results_for_angle = angle_groups.get(angle, [])
+            if not results_for_angle:
+                continue
+            print(f"Angle {angle:g}°")
+            summary_lines.append(f"Angle\t{angle:g}")
+            bwts_task1 = []
+            lambdas_task2 = []
+            avg_accs = []
+            for item in results_for_angle:
+                avg_accs.append(item['average'])
+                bwt_list = item.get('bwt') or []
+                bwt_task1 = bwt_list[0] if bwt_list else None
+                if bwt_task1 is not None:
+                    bwts_task1.append(bwt_task1)
+                lambda_list = item.get('lambda_task_averages') or []
+                lambda_task2 = lambda_list[1] if len(lambda_list) >= 2 else None
+                if lambda_task2 is not None:
+                    lambdas_task2.append(lambda_task2)
+                seed_label = item.get('seed', 'n/a')
+                msg = f"  Seed {seed_label}: avg={item['average']:.4f}"
+                if bwt_task1 is not None:
+                    msg += f", BWT_task1={bwt_task1:.4f}"
+                if lambda_task2 is not None:
+                    msg += f", lambda_task2={lambda_task2:.4f}"
+                print(msg)
+                summary_line = [f"Seed {seed_label}", f"avg {item['average']:.6f}"]
+                if bwt_task1 is not None:
+                    summary_line.append(f"BWT1 {bwt_task1:.6f}")
+                if lambda_task2 is not None:
+                    summary_line.append(f"lambda2 {lambda_task2:.6f}")
+                summary_lines.append("\t".join(summary_line))
+            mean_acc = sum(avg_accs) / len(avg_accs)
+            agg_line = f"    Mean accuracy: {mean_acc:.4f}"
+            summary_lines.append(f"MeanAcc\t{mean_acc:.6f}")
+            if bwts_task1:
+                mean_bwt = sum(bwts_task1) / len(bwts_task1)
+                agg_line += f", mean BWT_task1: {mean_bwt:.4f}"
+                summary_lines.append(f"MeanBWT1\t{mean_bwt:.6f}")
+            if lambdas_task2:
+                mean_lambda = sum(lambdas_task2) / len(lambdas_task2)
+                agg_line += f", mean lambda_task2: {mean_lambda:.4f}"
+                summary_lines.append(f"MeanLambda2\t{mean_lambda:.6f}")
+            print(agg_line)
+            summary_lines.append("")
+        base_stamp = multi_results[0]['param_stamp'] if multi_results else ""
+        sweep_stamp = re.sub(r'-Rot[^-]+', '-RotSweep', base_stamp, count=1) if base_stamp else "rotation-sweep"
+        sweep_path = os.path.join(args.r_dir, f"rotation-sweep-summary-{sweep_stamp}.txt")
+        with open(sweep_path, 'w') as sweep_file:
+            sweep_file.write("\n".join(summary_lines).rstrip() + "\n")
+        print(f"Rotation sweep summary saved to {sweep_path}")
+
+    if seed_count > 1 and not rotation_sweep and multi_results:
+        summary_path = _write_seed_summary(multi_results, args.r_dir)
+        print("\n" + " MULTI-SEED SUMMARY ".center(70, '='))
+        for result in multi_results:
+            print(f"Seed {result['seed']} (param_stamp: {result['param_stamp']})")
+            for context_idx, acc in enumerate(result['accuracies'], 1):
+                print(f" - Context {context_idx}: {acc:.4f}")
+            if result.get('bwt'):
+                print("   BWT:")
+                for context_idx, bwt_value in enumerate(result['bwt'], 1):
+                    print(f"    - Context {context_idx}: {bwt_value:.4f}")
+            print(f" => Average accuracy: {result['average']:.4f}\n")
+        overall_average = sum(item['average'] for item in multi_results) / len(multi_results)
+        print(f"Overall average accuracy across {len(multi_results)} seeds: {overall_average:.4f}")
+        if summary_path:
+            print(f"Summary saved to {summary_path}")
